@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 dotenv.config();
 
 const OPENAI_SUMMARY_MODEL = "gpt-4.1-mini";
-const ANTHROPIC_DRAFT_MODEL = "claude-sonnet-4-20250514";
+const OPENAI_DRAFT_MODEL = process.env.OPENAI_DRAFT_MODEL || "gpt-4.1-mini";
+const ANTHROPIC_DRAFT_MODEL = process.env.ANTHROPIC_DRAFT_MODEL || "claude-sonnet-4-6";
+const DRAFT_PROVIDER = process.env.DRAFT_PROVIDER || "openai";
 const app = express();
 const port = Number(process.env.PORT) || 3001;
 const allowedOrigin = process.env.CORS_ORIGIN || "http://localhost:5173";
@@ -195,6 +197,85 @@ Fill these fields:
   };
 };
 
+const fetchOpenAiDraft = async ({ prompt, apiKey }) => {
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: OPENAI_DRAFT_MODEL,
+      max_tokens: 4000,
+      messages: [
+        {
+          role: "system",
+          content: "You are an expert academic writer drafting formal scientific review paper sections.",
+        },
+        { role: "user", content: prompt },
+      ],
+    }),
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    return {
+      error: data?.error?.message || `OpenAI draft request failed with status ${response.status}.`,
+      status: response.status,
+    };
+  }
+
+  const content = data?.choices?.[0]?.message?.content || "";
+
+  if (!content) {
+    return {
+      error: "OpenAI returned an empty draft.",
+      status: 502,
+    };
+  }
+
+  return { content };
+};
+
+const fetchAnthropicDraft = async ({ prompt, apiKey }) => {
+  const response = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: ANTHROPIC_DRAFT_MODEL,
+      max_tokens: 4000,
+      messages: [{ role: "user", content: prompt }],
+    }),
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    return {
+      error: data?.error?.message || `Anthropic request failed with status ${response.status}.`,
+      status: response.status,
+    };
+  }
+
+  const content = Array.isArray(data?.content)
+    ? data.content.filter((c) => c.type === "text").map((c) => c.text).join("\n")
+    : "";
+
+  if (!content) {
+    return {
+      error: "Anthropic returned an empty draft.",
+      status: 502,
+    };
+  }
+
+  return { content };
+};
+
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
 });
@@ -298,38 +379,47 @@ INSTRUCTIONS:
 - Write ONLY this section.`;
 
   try {
-    const apiKey = requireEnv("ANTHROPIC_API_KEY");
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
+    if (DRAFT_PROVIDER === "anthropic") {
+      const result = await fetchAnthropicDraft({
+        prompt,
+        apiKey: requireEnv("ANTHROPIC_API_KEY"),
+      });
+
+      if (!result.error) return res.json({ content: result.content, provider: "anthropic" });
+
+      console.error("Anthropic draft request failed", {
+        status: result.status,
         model: ANTHROPIC_DRAFT_MODEL,
-        max_tokens: 4000,
-        messages: [{ role: "user", content: prompt }],
-      }),
-    });
+        error: result.error,
+      });
 
-    const data = await response.json().catch(() => ({}));
-
-    if (!response.ok) {
-      return res.status(response.status).json({
-        error: data?.error?.message || `Anthropic request failed with status ${response.status}.`,
+      return res.status(502).json({
+        error: result.error,
+        provider: "anthropic",
+        upstreamStatus: result.status,
+        model: ANTHROPIC_DRAFT_MODEL,
       });
     }
 
-    const content = Array.isArray(data?.content)
-      ? data.content.filter((c) => c.type === "text").map((c) => c.text).join("\n")
-      : "";
+    const result = await fetchOpenAiDraft({
+      prompt,
+      apiKey: requireEnv("OPENAI_API_KEY"),
+    });
 
-    if (!content) {
-      return res.status(502).json({ error: "Anthropic returned an empty draft." });
-    }
+    if (!result.error) return res.json({ content: result.content, provider: "openai" });
 
-    return res.json({ content });
+    console.error("OpenAI draft request failed", {
+      status: result.status,
+      model: OPENAI_DRAFT_MODEL,
+      error: result.error,
+    });
+
+    return res.status(502).json({
+      error: result.error,
+      provider: "openai",
+      upstreamStatus: result.status,
+      model: OPENAI_DRAFT_MODEL,
+    });
   } catch (error) {
     return res.status(500).json({ error: error.message || "Section drafting failed." });
   }
