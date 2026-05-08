@@ -568,13 +568,17 @@ export default function ReviewPaperTool() {
       )}
 
       {step === 3 && draft.length > 0 && (
-        <>
-          {summaries.length > 0 && (
-            <div style={{ ...S.card, marginBottom: 16 }}>
-              <h2 style={S.cardH}>📚 Source Extractions</h2>
-              <p style={S.cardP}>Expand any source to review its structured summary.</p>
+        <div style={S.draftWorkspace}>
+          <div style={S.sourcePane}>
+            <div style={S.paneHead}>
+              <div>
+                <h2 style={S.cardH}>📚 Source Extractions</h2>
+                <p style={S.cardP}>{summaries.length} saved summaries</p>
+              </div>
+            </div>
+            <div style={S.paneScroll}>
               {summaries.map((s, i) => (
-                <div key={s.name + i} style={{ borderTop: i > 0 ? "1px solid #e5e7eb" : "none" }}>
+                <div key={s.name + i} style={{ ...S.sourceItem, ...(i === 0 ? S.sourceItemFirst : {}) }}>
                   <button onClick={() => setExpandedSummary(expandedSummary === i ? null : i)} style={S.accBtn}>
                     <span style={{ flex: 1, textAlign: "left" }}>
                       {s.name}
@@ -591,10 +595,10 @@ export default function ReviewPaperTool() {
                 </div>
               ))}
             </div>
-          )}
+          </div>
 
-          <div style={S.card}>
-            <div style={S.draftHead}>
+          <div style={S.draftPane}>
+            <div style={S.paneHead}>
               <div>
                 <h2 style={S.cardH}>📝 Your Draft</h2>
                 <p style={S.cardP}>{draft.length} sections synthesized from {sourceCount} sources.</p>
@@ -604,20 +608,22 @@ export default function ReviewPaperTool() {
                 <button onClick={() => { setStep(1); setDraft([]); }} style={S.sec}>↺ Redo</button>
               </div>
             </div>
-            {draft.map((sec, i) => (
-              <div key={sec.title + i} style={S.draftSec}>
-                <h3 style={S.draftH3}><span style={S.draftNum}>{i + 1}</span>{sec.title}</h3>
-                <div style={S.draftBody}>
-                  {sec.content.split("\n").map((p, j) => (p.trim() ? <p key={j} style={S.draftP}>{p}</p> : null))}
+            <div style={S.paneScroll}>
+              {draft.map((sec, i) => (
+                <div key={sec.title + i} style={S.draftSec}>
+                  <h3 style={S.draftH3}><span style={S.draftNum}>{i + 1}</span>{sec.title}</h3>
+                  <div style={S.draftBody}>
+                    {sec.content.split("\n").map((p, j) => (p.trim() ? <p key={j} style={S.draftP}>{p}</p> : null))}
+                  </div>
                 </div>
-              </div>
-            ))}
-            <div style={{ ...S.actions, marginTop: 24 }}>
+              ))}
+            </div>
+            <div style={S.draftPaneActions}>
               <button onClick={() => { setStep(0); setDraft([]); setSummaries([]); }} style={S.sec}>← Start Over</button>
               <button onClick={copyDraft} style={S.pri}>📋 Copy Full Draft</button>
             </div>
           </div>
-        </>
+        </div>
       )}
 
       <p style={S.footer}>Always verify citations, add your own analysis, and revise thoroughly before submission.</p>
@@ -686,8 +692,16 @@ const S = {
   chk: { color: "#10b981", fontWeight: 700, marginRight: 8 },
   accBtn: { width: "100%", background: "none", border: "none", padding: "10px 0", fontSize: 14, fontWeight: 500, cursor: "pointer", display: "flex", alignItems: "center", gap: 8, color: "#374151", fontFamily: "'DM Sans', sans-serif" },
   accBody: { padding: "0 0 14px", position: "relative" },
-  accPre: { fontSize: 13, lineHeight: 1.6, color: "#4b5563", whiteSpace: "pre-wrap", wordBreak: "break-word", background: "#f9fafb", borderRadius: 6, padding: 14, margin: 0, fontFamily: "'DM Sans', sans-serif", maxHeight: 300, overflowY: "auto" },
+  accPre: { fontSize: 13, lineHeight: 1.6, color: "#4b5563", whiteSpace: "pre-wrap", wordBreak: "break-word", background: "#f9fafb", borderRadius: 6, padding: 14, margin: 0, fontFamily: "'DM Sans', sans-serif" },
   copySmall: { position: "absolute", top: 8, right: 8, background: "#fff", border: "1px solid #e5e7eb", borderRadius: 4, padding: "4px 8px", fontSize: 11, cursor: "pointer", color: "#6b7280", fontFamily: "'DM Sans', sans-serif" },
+  draftWorkspace: { maxWidth: 1180, margin: "0 auto", display: "grid", gridTemplateColumns: "minmax(300px, 0.9fr) minmax(420px, 1.35fr)", gap: 16, alignItems: "stretch" },
+  sourcePane: { minHeight: 0, height: "calc(100vh - 240px)", minWidth: 0, background: "#fff", borderRadius: 12, border: "1px solid #e5e7eb", padding: "22px 24px", boxShadow: "0 1px 3px rgba(0,0,0,0.04)", display: "flex", flexDirection: "column" },
+  draftPane: { minHeight: 0, height: "calc(100vh - 240px)", minWidth: 0, background: "#fff", borderRadius: 12, border: "1px solid #e5e7eb", padding: "22px 24px", boxShadow: "0 1px 3px rgba(0,0,0,0.04)", display: "flex", flexDirection: "column" },
+  paneHead: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12, paddingBottom: 14, borderBottom: "1px solid #e5e7eb", flexShrink: 0 },
+  paneScroll: { minHeight: 0, overflowY: "auto", paddingRight: 8, marginRight: -8 },
+  sourceItem: { borderTop: "1px solid #e5e7eb" },
+  sourceItemFirst: { borderTop: "none" },
+  draftPaneActions: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, paddingTop: 14, borderTop: "1px solid #e5e7eb", flexShrink: 0 },
   draftHead: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 16 },
   copyBtn: { background: "#f0fdf4", color: "#166534", border: "1px solid #bbf7d0", borderRadius: 8, padding: "8px 16px", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "'DM Sans', sans-serif" },
   draftSec: { borderTop: "1px solid #e5e7eb", padding: "24px 0" },
