@@ -1,6 +1,7 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 
 const STEPS = ["Sources", "Outline", "Generate", "Draft"];
+const WELCOME_STEP = -1;
 const SUMMARY_CONCURRENCY = 4;
 const PROJECT_DB_NAME = "review-paper-architect";
 const PROJECT_STORE_NAME = "projects";
@@ -127,8 +128,19 @@ const defaultProjectTitle = (files, summaries) => {
   return `${sourceNames[0].replace(/\.pdf$/i, "")} + ${sourceNames.length - 1} more`;
 };
 
+const buildPubMedSummary = (paper) => [
+  `CITATION: ${paper.authors || "Unknown authors"}${paper.year ? `, ${paper.year}` : ""}. ${paper.title || "Untitled"}. ${paper.journal || "Unknown journal"}.`,
+  "STUDY TYPE: PubMed indexed article",
+  `OBJECTIVE: ${paper.abstract && paper.abstract !== "No abstract available" ? paper.abstract : "No abstract was available from PubMed."}`,
+  `METHODS: ${paper.abstract && paper.abstract !== "No abstract available" ? paper.abstract : "Review the full article for methods details."}`,
+  `KEY FINDINGS: ${paper.abstract && paper.abstract !== "No abstract available" ? paper.abstract : "Review the full article for key findings."}`,
+  "CONCLUSIONS: Use the PubMed abstract and full article to verify conclusions before final submission.",
+  "LIMITATIONS: PubMed metadata may only include the abstract, not full-text methods, results, or limitations.",
+  `RELEVANCE: PubMed, PMID ${paper.pmid || "unknown"}${paper.doi ? `, DOI ${paper.doi}` : ""}`,
+].join("\n");
+
 export default function ReviewPaperTool() {
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState(WELCOME_STEP);
   const [files, setFiles] = useState([]);
   const [outline, setOutline] = useState([
     { id: 1, title: "Introduction", description: "Background, significance, and scope of the review" },
@@ -147,6 +159,10 @@ export default function ReviewPaperTool() {
   const [recentProjects, setRecentProjects] = useState([]);
   const [currentProjectId, setCurrentProjectId] = useState("");
   const [savingProject, setSavingProject] = useState(false);
+  const [pubmedQuery, setPubmedQuery] = useState("");
+  const [pubmedLoading, setPubmedLoading] = useState(false);
+  const [pubmedResult, setPubmedResult] = useState(null);
+  const [savedSummariesOpen, setSavedSummariesOpen] = useState(false);
   const loadingProjectRef = useRef(false);
   const fileInputRef = useRef(null);
 
@@ -232,6 +248,30 @@ export default function ReviewPaperTool() {
     }, 0);
   };
 
+  const startNewProject = () => {
+    loadingProjectRef.current = true;
+    setCurrentProjectId("");
+    setFiles([]);
+    setOutline([
+      { id: 1, title: "Introduction", description: "Background, significance, and scope of the review" },
+      { id: 2, title: "Methods", description: "Search strategy, inclusion/exclusion criteria" },
+    ]);
+    setNextId(3);
+    setSummaries([]);
+    setDraft([]);
+    setStep(0);
+    setPhase("");
+    setProgress({ current: 0, total: 0, section: "" });
+    setError("");
+    setExpandedSummary(null);
+    setPubmedQuery("");
+    setPubmedResult(null);
+    setSavedSummariesOpen(false);
+    setTimeout(() => {
+      loadingProjectRef.current = false;
+    }, 0);
+  };
+
   const removeProject = async (projectId) => {
     await deleteProject(projectId);
     setRecentProjects((prev) => prev.filter((p) => p.id !== projectId));
@@ -304,6 +344,57 @@ export default function ReviewPaperTool() {
     };
   };
 
+  const searchPubMed = async (event) => {
+    event.preventDefault();
+    const query = pubmedQuery.trim();
+    if (!query) return;
+
+    setPubmedLoading(true);
+    setPubmedResult(null);
+    setError("");
+
+    try {
+      const resp = await fetch(
+        apiUrl(`/api/pubmed/search?query=${encodeURIComponent(query)}&maxResults=5`)
+      );
+      const data = await resp.json().catch(() => ({}));
+
+      if (!resp.ok) {
+        throw new Error(data?.error || "PubMed search failed.");
+      }
+
+      setPubmedResult(data);
+    } catch (err) {
+      setError(err.message || "PubMed search failed.");
+    } finally {
+      setPubmedLoading(false);
+    }
+  };
+
+  const addPubMedPaper = (paper) => {
+    const exists = summaries.some((summary) => summary.pmid && summary.pmid === paper.pmid);
+    if (exists) return;
+
+    setSummaries((prev) => [
+      ...prev,
+      {
+        name: `${paper.title || "PubMed article"}${paper.pmid ? ` (PMID ${paper.pmid})` : ""}`,
+        summary: buildPubMedSummary(paper),
+        cacheHit: false,
+        cachedAt: new Date().toISOString(),
+        pmid: paper.pmid || null,
+        source: "pubmed",
+        paper,
+      },
+    ]);
+    setError("");
+  };
+
+  const addAllPubMedPapers = () => {
+    const papers = pubmedResult?.papers || [];
+    papers.forEach(addPubMedPaper);
+  };
+
   const draftSection = async (section, allSummaries, outlineText, previousSections) => {
     const resp = await fetch(apiUrl("/api/draft"), {
       method: "POST",
@@ -326,20 +417,20 @@ export default function ReviewPaperTool() {
   };
 
   const generate = async () => {
-    const hasSavedSummaries = summaries.length > 0;
+    const savedSummaries = [...summaries];
+    const hasFilesToExtract = files.length > 0;
 
     setGenerating(true);
     setError("");
     setDraft([]);
-    if (!hasSavedSummaries) setSummaries([]);
     setStep(2);
 
-    const extractionCount = hasSavedSummaries ? 0 : files.length;
+    const extractionCount = hasFilesToExtract ? files.length : 0;
     const totalSteps = extractionCount + outline.length;
 
     try {
-      setPhase(hasSavedSummaries ? "drafting" : "extracting");
-      const extracted = hasSavedSummaries ? [...summaries] : new Array(files.length);
+      setPhase(hasFilesToExtract ? "extracting" : "drafting");
+      const extracted = new Array(files.length);
       let nextIndex = 0;
       let completed = 0;
 
@@ -364,7 +455,7 @@ export default function ReviewPaperTool() {
           };
           completed += 1;
 
-          setSummaries(extracted.filter(Boolean));
+          setSummaries([...savedSummaries, ...extracted.filter(Boolean)]);
           setProgress({
             current: completed,
             total: totalSteps,
@@ -373,12 +464,16 @@ export default function ReviewPaperTool() {
         }
       };
 
-      if (!hasSavedSummaries) {
+      if (hasFilesToExtract) {
         const workerCount = Math.min(SUMMARY_CONCURRENCY, files.length);
         await Promise.all(
           Array.from({ length: workerCount }, () => runSummaryWorker())
         );
       }
+
+      const sourceSummaries = hasFilesToExtract
+        ? [...savedSummaries, ...extracted.filter(Boolean)]
+        : savedSummaries;
 
       setPhase("drafting");
       const outlineText = outline
@@ -389,7 +484,7 @@ export default function ReviewPaperTool() {
       for (let i = 0; i < outline.length; i += 1) {
         setProgress({ current: extractionCount + i, total: totalSteps, section: `Drafting: ${outline[i].title}` });
         const prev = results.map((r) => `## ${r.title}\n${r.content}`).join("\n\n");
-        const content = await draftSection(outline[i], extracted, outlineText, prev);
+        const content = await draftSection(outline[i], sourceSummaries, outlineText, prev);
         results.push({ title: outline[i].title, content });
         setDraft([...results]);
       }
@@ -425,38 +520,35 @@ export default function ReviewPaperTool() {
       <div style={S.header}>
         <h1 style={S.title}>Review Paper Architect</h1>
         <p style={S.subtitle}>Upload sources → define structure → generate your draft</p>
-        {recentProjects.length > 0 && (
-          <div style={S.recentWrap}>
-            <div style={S.recentTop}>
-              <span style={S.recentLabel}>Recent projects</span>
+        {step !== WELCOME_STEP && (
+          <>
+            <div style={S.workHeaderActions}>
+              <button onClick={() => setStep(WELCOME_STEP)} style={S.sec}>← Projects</button>
               <span style={S.saveState}>{savingProject ? "Saving..." : currentProjectId ? "Saved locally" : ""}</span>
             </div>
-            <div style={S.recentList}>
-              {recentProjects.map((project) => (
-                <div key={project.id} style={{ ...S.projectChip, ...(project.id === currentProjectId ? S.projectActive : {}) }}>
-                  <button onClick={() => loadProject(project.id)} style={S.projectOpen}>
-                    <span style={S.projectTitle}>{project.title}</span>
-                    <span style={S.projectMeta}>
-                      {getProjectSources(project).length || project.summaries?.length || 0} sources • {project.summaries?.length || 0} summaries • {project.outline?.length || 0} sections • {formatProjectTime(project.updatedAt)}
-                    </span>
+            <div style={S.steps}>
+              {STEPS.map((label, i) => (
+                <div key={label} style={S.stepRow}>
+                  <div style={{ ...S.stepDot, ...(i <= step ? S.dotActive : {}), ...(i === step ? S.dotCurrent : {}) }}>
+                    {i < step ? "✓" : i + 1}
+                  </div>
+                  <button
+                    onClick={() => setStep(i)}
+                    disabled={generating || (i === 2 && step !== 2)}
+                    style={{
+                      ...S.stepButton,
+                      ...(i === step ? S.labelActive : {}),
+                      ...(generating || (i === 2 && step !== 2) ? S.stepButtonDisabled : {}),
+                    }}
+                  >
+                    {label}
                   </button>
-                  <button onClick={() => removeProject(project.id)} style={S.projectDelete} title="Remove from recent projects">×</button>
+                  {i < 3 && <div style={S.stepLine} />}
                 </div>
               ))}
             </div>
-          </div>
+          </>
         )}
-        <div style={S.steps}>
-          {STEPS.map((label, i) => (
-            <div key={label} style={S.stepRow}>
-              <div style={{ ...S.stepDot, ...(i <= step ? S.dotActive : {}), ...(i === step ? S.dotCurrent : {}) }}>
-                {i < step ? "✓" : i + 1}
-              </div>
-              <span style={{ ...S.stepLabel, ...(i === step ? S.labelActive : {}) }}>{label}</span>
-              {i < 3 && <div style={S.stepLine} />}
-            </div>
-          ))}
-        </div>
       </div>
 
       {error && (
@@ -466,10 +558,97 @@ export default function ReviewPaperTool() {
         </div>
       )}
 
+      {step === WELCOME_STEP && (
+        <div style={S.welcome}>
+          <div style={S.welcomeIntro}>
+            <h2 style={S.welcomeTitle}>Welcome back</h2>
+            <p style={S.welcomeText}>Open a saved review project or start a clean workspace for a new draft.</p>
+            <button onClick={startNewProject} style={S.startBtn}>Start New Project</button>
+          </div>
+
+          <div style={S.welcomePanel}>
+            <div style={S.recentTop}>
+              <span style={S.recentLabel}>Recent projects</span>
+              <span style={S.saveState}>{recentProjects.length} saved</span>
+            </div>
+            {recentProjects.length > 0 ? (
+              <div style={S.welcomeRecentList}>
+                {recentProjects.map((project) => (
+                  <div key={project.id} style={S.welcomeProject}>
+                    <button onClick={() => loadProject(project.id)} style={S.welcomeProjectOpen}>
+                      <span style={S.projectTitle}>{project.title}</span>
+                      <span style={S.projectMeta}>
+                        {getProjectSources(project).length || project.summaries?.length || 0} sources • {project.summaries?.length || 0} summaries • {project.draft?.length || 0} draft sections • {formatProjectTime(project.updatedAt)}
+                      </span>
+                    </button>
+                    <button onClick={() => removeProject(project.id)} style={S.projectDelete} title="Remove from recent projects">×</button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div style={S.emptyProjects}>No recent projects yet.</div>
+            )}
+          </div>
+        </div>
+      )}
+
       {step === 0 && (
         <div style={S.card}>
           <h2 style={S.cardH}>📄 Upload Source Articles</h2>
           <p style={S.cardP}>Add your PDFs. Text is extracted locally in your browser, then sent to your backend for AI processing.</p>
+          <form onSubmit={searchPubMed} style={S.pubmedForm}>
+            <input
+              value={pubmedQuery}
+              onChange={(e) => setPubmedQuery(e.target.value)}
+              placeholder="Search PubMed"
+              style={S.pubmedInput}
+            />
+            <button
+              type="submit"
+              disabled={pubmedLoading || !pubmedQuery.trim()}
+              style={{ ...S.pubmedButton, ...((pubmedLoading || !pubmedQuery.trim()) ? S.dis : {}) }}
+            >
+              {pubmedLoading ? "Searching..." : "Search"}
+            </button>
+          </form>
+          {pubmedResult && (
+            <div style={S.pubmedResults}>
+              <div style={S.pubmedResultsHead}>
+                <span style={S.pubmedStatus}>
+                  {pubmedResult.papers?.length || 0} PubMed results
+                  {pubmedResult.total ? ` of ${pubmedResult.total}` : ""}
+                </span>
+                {(pubmedResult.papers?.length || 0) > 0 && (
+                  <button onClick={addAllPubMedPapers} style={S.pubmedAddAll}>Add All</button>
+                )}
+              </div>
+              {(pubmedResult.papers || []).map((paper) => {
+                const added = summaries.some((summary) => summary.pmid && summary.pmid === paper.pmid);
+                return (
+                  <div key={paper.pmid || paper.title} style={S.pubmedItem}>
+                    <div style={S.pubmedItemText}>
+                      <h3 style={S.pubmedTitle}>{paper.title}</h3>
+                      <p style={S.pubmedMeta}>
+                        {paper.authors} • {paper.journal}{paper.year ? ` • ${paper.year}` : ""}{paper.pmid ? ` • PMID ${paper.pmid}` : ""}
+                      </p>
+                      <p style={S.pubmedAbstract}>{paper.abstract}</p>
+                      <div style={S.pubmedLinks}>
+                        {paper.pubmedUrl && <a href={paper.pubmedUrl} target="_blank" rel="noreferrer" style={S.pubmedLink}>PubMed</a>}
+                        {paper.fullTextUrl && <a href={paper.fullTextUrl} target="_blank" rel="noreferrer" style={S.pubmedLink}>DOI</a>}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => addPubMedPaper(paper)}
+                      disabled={added}
+                      style={{ ...S.pubmedAdd, ...(added ? S.dis : {}) }}
+                    >
+                      {added ? "Added" : "Add"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
           <div
             style={{ ...S.drop, ...(dragOver ? S.dropActive : {}) }}
             onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
@@ -502,9 +681,28 @@ export default function ReviewPaperTool() {
               ))}
             </div>
           )}
+          {files.length === 0 && summaries.length > 0 && (
+            <div style={S.fList}>
+              <button onClick={() => setSavedSummariesOpen((open) => !open)} style={S.fHeadButton}>
+                <span>{summaries.length} saved summar{summaries.length === 1 ? "y" : "ies"} available</span>
+                <span>{savedSummariesOpen ? "▾" : "▸"}</span>
+              </button>
+              {savedSummariesOpen && (
+                <div style={S.savedSummaryList}>
+                  {summaries.map((s, i) => (
+                    <div key={s.name + i} style={S.fItem}>
+                      <span>📚</span>
+                      <span style={S.fName}>{s.name}</span>
+                      <span style={S.fSize}>summary</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           <div style={S.actions}>
             <div />
-            <button onClick={() => setStep(1)} disabled={!files.length} style={{ ...S.pri, ...(!files.length ? S.dis : {}) }}>
+            <button onClick={() => setStep(1)} disabled={!sourceCount} style={{ ...S.pri, ...(!sourceCount ? S.dis : {}) }}>
               Continue to Outline →
             </button>
           </div>
@@ -605,7 +803,6 @@ export default function ReviewPaperTool() {
               </div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <button onClick={copyDraft} style={S.copyBtn}>📋 Copy All</button>
-                <button onClick={() => { setStep(1); setDraft([]); }} style={S.sec}>↺ Redo</button>
               </div>
             </div>
             <div style={S.paneScroll}>
@@ -619,7 +816,6 @@ export default function ReviewPaperTool() {
               ))}
             </div>
             <div style={S.draftPaneActions}>
-              <button onClick={() => { setStep(0); setDraft([]); setSummaries([]); }} style={S.sec}>← Start Over</button>
               <button onClick={copyDraft} style={S.pri}>📋 Copy Full Draft</button>
             </div>
           </div>
@@ -636,6 +832,17 @@ const S = {
   header: { maxWidth: 780, margin: "0 auto", padding: "32px 0 24px" },
   title: { fontSize: 28, fontWeight: 700, margin: 0, letterSpacing: "-0.02em", color: "#0f1b2d" },
   subtitle: { fontSize: 14, color: "#6b7280", margin: "6px 0 20px", fontFamily: "'DM Sans', system-ui, sans-serif" },
+  workHeaderActions: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 16 },
+  welcome: { maxWidth: 980, margin: "0 auto", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 18, alignItems: "stretch" },
+  welcomeIntro: { background: "#fff", border: "1px solid #e5e7eb", borderRadius: 12, padding: "32px 34px", boxShadow: "0 1px 3px rgba(0,0,0,0.04)", display: "flex", flexDirection: "column", justifyContent: "center", minHeight: 300 },
+  welcomeTitle: { fontSize: 34, lineHeight: 1.05, fontWeight: 700, margin: "0 0 10px", color: "#0f1b2d" },
+  welcomeText: { fontSize: 15, lineHeight: 1.6, color: "#4b5563", margin: "0 0 24px", fontFamily: "'DM Sans', system-ui, sans-serif" },
+  startBtn: { alignSelf: "flex-start", background: "#0f1b2d", color: "#fff", border: "none", borderRadius: 8, padding: "12px 22px", fontSize: 14, fontWeight: 700, cursor: "pointer", fontFamily: "'DM Sans', system-ui, sans-serif" },
+  welcomePanel: { background: "#fff", border: "1px solid #e5e7eb", borderRadius: 12, padding: 16, boxShadow: "0 1px 3px rgba(0,0,0,0.04)", minHeight: 300 },
+  welcomeRecentList: { display: "flex", flexDirection: "column", gap: 8, maxHeight: 420, overflowY: "auto", paddingRight: 4 },
+  welcomeProject: { display: "flex", alignItems: "stretch", minWidth: 0, border: "1px solid #e5e7eb", borderRadius: 8, background: "#fafafa", overflow: "hidden" },
+  welcomeProjectOpen: { flex: 1, minWidth: 0, background: "none", border: "none", padding: "12px 12px", cursor: "pointer", textAlign: "left" },
+  emptyProjects: { border: "1px dashed #d1d5db", borderRadius: 8, padding: "34px 18px", color: "#9ca3af", textAlign: "center", fontSize: 14, fontFamily: "'DM Sans', system-ui, sans-serif" },
   recentWrap: { background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8, padding: 12, marginBottom: 18, boxShadow: "0 1px 2px rgba(0,0,0,0.03)" },
   recentTop: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 10 },
   recentLabel: { fontSize: 12, fontWeight: 700, color: "#374151", textTransform: "uppercase", letterSpacing: "0.05em", fontFamily: "'DM Sans', system-ui, sans-serif" },
@@ -653,17 +860,36 @@ const S = {
   dotActive: { background: "#0f1b2d", color: "#fff" },
   dotCurrent: { boxShadow: "0 0 0 3px rgba(15,27,45,0.15)" },
   stepLabel: { fontSize: 13, color: "#9ca3af", fontFamily: "'DM Sans', sans-serif", fontWeight: 500 },
+  stepButton: { background: "none", border: "none", padding: 0, fontSize: 13, color: "#9ca3af", fontFamily: "'DM Sans', sans-serif", fontWeight: 500, cursor: "pointer" },
+  stepButtonDisabled: { cursor: "not-allowed", opacity: 0.55 },
   labelActive: { color: "#0f1b2d", fontWeight: 600 },
   stepLine: { width: 24, height: 2, background: "#e5e7eb", margin: "0 4px" },
   card: { maxWidth: 780, margin: "0 auto", background: "#fff", borderRadius: 12, border: "1px solid #e5e7eb", padding: "28px 32px", boxShadow: "0 1px 3px rgba(0,0,0,0.04)" },
   cardH: { fontSize: 20, fontWeight: 700, margin: "0 0 4px", color: "#0f1b2d" },
   cardP: { fontSize: 14, color: "#6b7280", margin: "0 0 20px", fontFamily: "'DM Sans', sans-serif", lineHeight: 1.5 },
+  pubmedForm: { display: "flex", gap: 8, marginBottom: 12 },
+  pubmedInput: { flex: 1, minWidth: 0, padding: "10px 12px", border: "1px solid #d1d5db", borderRadius: 8, fontSize: 14, fontFamily: "'DM Sans', system-ui, sans-serif", color: "#1f2937", outline: "none", boxSizing: "border-box" },
+  pubmedButton: { background: "#0f1b2d", color: "#fff", border: "none", borderRadius: 8, padding: "10px 18px", fontSize: 14, fontWeight: 600, cursor: "pointer", fontFamily: "'DM Sans', system-ui, sans-serif", flexShrink: 0 },
+  pubmedResults: { border: "1px solid #e5e7eb", borderRadius: 8, marginBottom: 16, overflow: "hidden" },
+  pubmedResultsHead: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "9px 12px", background: "#f9fafb", borderBottom: "1px solid #e5e7eb" },
+  pubmedStatus: { color: "#166534", fontSize: 13, fontWeight: 600, fontFamily: "'DM Sans', system-ui, sans-serif", lineHeight: 1.5 },
+  pubmedAddAll: { background: "#ecfdf5", color: "#166534", border: "1px solid #bbf7d0", borderRadius: 6, padding: "6px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "'DM Sans', system-ui, sans-serif" },
+  pubmedItem: { display: "flex", alignItems: "flex-start", gap: 12, padding: 12, borderTop: "1px solid #f3f4f6" },
+  pubmedItemText: { flex: 1, minWidth: 0 },
+  pubmedTitle: { margin: "0 0 4px", fontSize: 15, lineHeight: 1.35, color: "#111827", fontFamily: "'DM Sans', system-ui, sans-serif" },
+  pubmedMeta: { margin: "0 0 8px", fontSize: 12, color: "#6b7280", fontFamily: "'DM Sans', system-ui, sans-serif", lineHeight: 1.4 },
+  pubmedAbstract: { margin: 0, fontSize: 13, color: "#374151", fontFamily: "'DM Sans', system-ui, sans-serif", lineHeight: 1.5, display: "-webkit-box", WebkitLineClamp: 4, WebkitBoxOrient: "vertical", overflow: "hidden" },
+  pubmedLinks: { display: "flex", gap: 10, marginTop: 8 },
+  pubmedLink: { fontSize: 12, color: "#2563eb", textDecoration: "none", fontFamily: "'DM Sans', system-ui, sans-serif", fontWeight: 600 },
+  pubmedAdd: { background: "#0f1b2d", color: "#fff", border: "none", borderRadius: 6, padding: "7px 12px", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "'DM Sans', system-ui, sans-serif", flexShrink: 0 },
   drop: { border: "2px dashed #d1d5db", borderRadius: 10, padding: "36px 24px", textAlign: "center", cursor: "pointer", background: "#fafafa", transition: "all 0.2s" },
   dropActive: { borderColor: "#0f1b2d", background: "#f0f4f8" },
   dropMain: { fontSize: 15, fontWeight: 600, color: "#374151", margin: "8px 0 4px", fontFamily: "'DM Sans', sans-serif" },
   dropSub: { fontSize: 13, color: "#9ca3af", margin: 0, fontFamily: "'DM Sans', sans-serif" },
   fList: { marginTop: 16, border: "1px solid #e5e7eb", borderRadius: 8, overflow: "hidden" },
   fHead: { padding: "8px 14px", background: "#f9fafb", borderBottom: "1px solid #e5e7eb", fontSize: 12, fontWeight: 600, color: "#6b7280", textTransform: "uppercase", letterSpacing: "0.05em", fontFamily: "'DM Sans', sans-serif" },
+  fHeadButton: { width: "100%", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, padding: "8px 14px", background: "#f9fafb", border: "none", fontSize: 12, fontWeight: 600, color: "#6b7280", textTransform: "uppercase", letterSpacing: "0.05em", fontFamily: "'DM Sans', sans-serif", cursor: "pointer" },
+  savedSummaryList: { maxHeight: 220, overflowY: "auto", borderTop: "1px solid #e5e7eb" },
   fItem: { display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderBottom: "1px solid #f3f4f6", fontSize: 14, fontFamily: "'DM Sans', sans-serif" },
   fName: { flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 500, color: "#1f2937" },
   fSize: { fontSize: 12, color: "#9ca3af", flexShrink: 0 },

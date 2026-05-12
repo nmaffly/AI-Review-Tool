@@ -102,6 +102,90 @@ const persistSummaryCache = async () => {
   return cacheWriteQueue;
 };
 
+const decodeXmlEntities = (value = "") =>
+  value
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_match, code) => String.fromCharCode(Number(code)))
+    .replace(/\s+/g, " ")
+    .trim();
+
+const parsePubMedXml = (xml) => {
+  const papers = [];
+  
+  // Extract each PubmedArticle
+  const articleRegex = /<PubmedArticle>([\s\S]*?)<\/PubmedArticle>/g;
+  let articleMatch;
+  
+  while ((articleMatch = articleRegex.exec(xml)) !== null) {
+    const articleXml = articleMatch[1];
+    
+    // Extract PMID
+    const pmidMatch = articleXml.match(/<PMID[^>]*>(\d+)<\/PMID>/);
+    const pmid = pmidMatch ? pmidMatch[1] : null;
+    
+    // Extract Title
+    const titleMatch = articleXml.match(/<ArticleTitle>([\s\S]*?)<\/ArticleTitle>/);
+    const title = titleMatch ? decodeXmlEntities(titleMatch[1]) : "No title available";
+    
+    // Extract Authors
+    const authors = [];
+    const authorRegex = /<Author[^>]*>[\s\S]*?<LastName>(.*?)<\/LastName>[\s\S]*?<ForeName>(.*?)<\/ForeName>[\s\S]*?<\/Author>/g;
+    let authorMatch;
+    while ((authorMatch = authorRegex.exec(articleXml)) !== null) {
+      authors.push(`${decodeXmlEntities(authorMatch[2])} ${decodeXmlEntities(authorMatch[1])}`);
+    }
+    const authorsText = authors.length > 0 
+      ? authors.length === 1 
+        ? authors[0] 
+        : `${authors[0]} et al.`
+      : "Unknown authors";
+    
+    // Extract Abstract
+    const abstractParts = [];
+    const abstractRegex = /<AbstractText[^>]*>([\s\S]*?)<\/AbstractText>/g;
+    let abstractMatch;
+    while ((abstractMatch = abstractRegex.exec(articleXml)) !== null) {
+      const labelMatch = abstractMatch[0].match(/Label="([^"]+)"/);
+      const label = labelMatch ? `${decodeXmlEntities(labelMatch[1])}: ` : "";
+      const text = decodeXmlEntities(abstractMatch[1]);
+      if (text) abstractParts.push(`${label}${text}`);
+    }
+    const abstract = abstractParts.length > 0 ? abstractParts.join(' ') : "No abstract available";
+    
+    // Extract Journal
+    const journalMatch = articleXml.match(/<Title>(.*?)<\/Title>/);
+    const journal = journalMatch ? decodeXmlEntities(journalMatch[1]) : "Unknown journal";
+    
+    // Extract Publication Year
+    const yearMatch = articleXml.match(/<PubDate>[\s\S]*?<Year>(\d{4})<\/Year>/);
+    const year = yearMatch ? yearMatch[1] : null;
+    
+    // Extract DOI
+    const doiMatch = articleXml.match(/<ArticleId IdType="doi">(.*?)<\/ArticleId>/);
+    const doi = doiMatch ? decodeXmlEntities(doiMatch[1]) : null;
+    
+    papers.push({
+      pmid,
+      title,
+      authors: authorsText,
+      abstract,
+      journal,
+      year,
+      doi,
+      pubmedUrl: pmid ? `https://pubmed.ncbi.nlm.nih.gov/${pmid}/` : null,
+      fullTextUrl: doi ? `https://doi.org/${doi}` : null,
+    });
+  }
+  
+  return papers;
+};
+
 const fetchOpenAiSummary = async ({ text, fileName, apiKey }) => {
   for (let attempt = 0; attempt <= OPENAI_MAX_RETRIES; attempt += 1) {
     const response = await fetch("https://api.openai.com/v1/chat/completions", {
@@ -286,6 +370,54 @@ app.get("/api/cache/stats", async (_req, res) => {
     res.json({ entries: Object.keys(cache).length });
   } catch (error) {
     res.status(500).json({ error: error.message || "Failed to load cache stats." });
+  }
+});
+
+app.get("/api/pubmed/search", async (req, res) => {
+  const query = String(req.query.query || "").trim();
+  const maxResults = Math.min(Number(req.query.maxResults) || 5, 20);
+
+  if (!query) {
+    return res.status(400).json({ error: "Missing PubMed search query." });
+  }
+
+  try {
+    // get PMIDs matching query
+    const searchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi`
+      + `?db=pubmed&term=${encodeURIComponent(query)}&retmax=${maxResults}&retmode=json`;
+
+    const searchRes = await fetch(searchUrl);
+    if (!searchRes.ok) {
+      return res.status(searchRes.status).json({ error: "PubMed search failed." });
+    }
+
+    const searchData = await searchRes.json();
+    const pmids = searchData?.esearchresult?.idlist || [];
+
+    if (pmids.length === 0) {
+      return res.json({ papers: [], total: searchData?.esearchresult?.count || "0" });
+    }
+
+    // fetch title/abstract/metadata for those PMIDs
+    const fetchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi`
+      + `?db=pubmed&id=${pmids.join(",")}&retmode=xml`;
+
+    const fetchRes = await fetch(fetchUrl);
+    if (!fetchRes.ok) {
+      return res.status(fetchRes.status).json({ error: "PubMed fetch failed." });
+    }
+
+    const xml = await fetchRes.text();
+
+    // Parse the XML and extract paper details
+    const papers = parsePubMedXml(xml);
+
+    res.json({
+      papers,
+      total: searchData?.esearchresult?.count || "0",
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message || "PubMed search failed." });
   }
 });
 
